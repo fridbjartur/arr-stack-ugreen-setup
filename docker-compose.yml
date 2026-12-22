@@ -1,21 +1,46 @@
 #########################
 # Networks              #
 #########################
+# Plain bridge network. No fixed subnet and no static IPs:
+#  - Docker picks a free subnet itself, so it can never clash with your
+#    router's LAN range or another Docker network on the NAS.
+#  - Containers reach each other by service name (e.g. http://gluetun:7878,
+#    http://jellyfin:8096). Names survive restarts, reboots and router changes.
 networks:
   arr-network:
     driver: bridge
-    ipam:
-      config:
-        - subnet: 172.20.0.0/16
 
 #########################
-# Logging               #
+# Shared settings       #
 #########################
 x-logging: &default-logging
   driver: "json-file"
   options:
     max-size: "10m"
     max-file: "3"
+
+# Environment shared by all linuxserver.io images
+x-lsio-env: &lsio-env
+  PUID: ${PUID:-1000}
+  PGID: ${PGID:-10}
+  TZ: ${TZ:-Europe/London}
+
+# Base for every app that routes ALL its traffic through the VPN.
+# These containers share gluetun's network stack, so:
+#  - they must NOT have their own `ports:` or `networks:` (publish ports on gluetun)
+#  - they are reached via the name "gluetun", e.g. http://gluetun:8989
+#  - `restart: true` re-creates them whenever gluetun is restarted, otherwise
+#    they are left with a dead network namespace.
+x-vpn-service: &vpn-service
+  network_mode: "service:gluetun"
+  depends_on:
+    gluetun:
+      condition: service_healthy
+      restart: true
+  labels:
+    - deunhealth.restart.on.unhealthy=true
+  restart: unless-stopped
+  logging: *default-logging
 
 #########################
 # Services              #
@@ -25,8 +50,27 @@ services:
   # VPN Gateway (Gluetun)                     #
   #############################################
   gluetun:
-    image: qmcgaw/gluetun
+    image: qmcgaw/gluetun:latest
     container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    # Every variable in .env is passed to gluetun, so any extra gluetun option
+    # (WIREGUARD_PRIVATE_KEY, SERVER_CITIES, FIREWALL_OUTBOUND_SUBNETS, ...) can
+    # simply be added to .env.
+    env_file:
+      - .env
+    environment:
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-protonvpn}
+      VPN_TYPE: ${VPN_TYPE:-openvpn}
+      OPENVPN_USER: ${OPENVPN_USER:-}
+      OPENVPN_PASSWORD: ${OPENVPN_PASSWORD:-}
+      SERVER_COUNTRIES: ${VPN_COUNTRIES:-United Kingdom}
+      TZ: ${TZ:-Europe/London}
+    volumes:
+      - ${APP_ROOT:-/volume2/docker/arr-stack}/gluetun/config:/gluetun
+    # Ports for everything that runs behind the VPN are published here.
     ports:
       - 9696:9696 # prowlarr
       - 7878:7878 # radarr
@@ -36,25 +80,9 @@ services:
       - 6881:6881 # qbittorrent tcp
       - 6881:6881/udp # qbittorrent udp
       - 8191:8191 # flaresolverr
-    cap_add:
-      - NET_ADMIN
-    devices:
-      - /dev/net/tun:/dev/net/tun
-    env_file:
-      - .env
-    volumes:
-      - ${APP_ROOT:-/volume2/docker/arr-stack}/gluetun/config:/gluetun
-    environment:
-      - VPN_SERVICE_PROVIDER=${VPN_SERVICE_PROVIDER:-proton}
-      - VPN_TYPE=${VPN_TYPE:-openvpn}
-      - OPENVPN_USER=${OPENVPN_USER}
-      - OPENVPN_PASSWORD=${OPENVPN_PASSWORD}
-      - SERVER_COUNTRIES=${VPN_COUNTRIES:-United Kingdom}
-      - TZ=${TZ:-Europe/London}
     networks:
-      arr-network:
-        ipv4_address: 172.20.0.2   # stable address for anything that must reach services behind gluetun
-    restart: always
+      - arr-network
+    restart: unless-stopped
     logging: *default-logging
     healthcheck:
       test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
@@ -67,26 +95,17 @@ services:
   # Movie Management (Radarr via VPN)        #
   #############################################
   radarr:
+    <<: *vpn-service
     image: lscr.io/linuxserver/radarr:latest
     container_name: radarr
-    network_mode: "service:gluetun"
-    depends_on:
-      gluetun:
-        condition: service_healthy
     environment:
-      - PUID=${PUID:-1000}
-      - PGID=${PGID:-10}
-      - TZ=${TZ:-Europe/London}
+      <<: *lsio-env
     volumes:
       - ${APP_ROOT:-/volume2/docker/arr-stack}/radarr/config:/config
       - ${MEDIA_ROOT:-/volume1/Media}/movies:/movies
       - ${MEDIA_ROOT:-/volume1/Media}/downloads:/downloads
-    labels:
-      - deunhealth.restart.on.unhealthy=true
-    restart: always
-    logging: *default-logging
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:7878/"]
+      test: ["CMD", "curl", "-f", "http://localhost:7878/ping"]
       interval: 2m
       timeout: 10s
       retries: 3
@@ -95,26 +114,17 @@ services:
   # TV Show Management (Sonarr via VPN)      #
   #############################################
   sonarr:
+    <<: *vpn-service
     image: lscr.io/linuxserver/sonarr:latest
     container_name: sonarr
-    network_mode: "service:gluetun"
-    depends_on:
-      gluetun:
-        condition: service_healthy
     environment:
-      - PUID=${PUID:-1000}
-      - PGID=${PGID:-10}
-      - TZ=${TZ:-Europe/London}
+      <<: *lsio-env
     volumes:
       - ${APP_ROOT:-/volume2/docker/arr-stack}/sonarr/config:/config
       - ${MEDIA_ROOT:-/volume1/Media}/tv:/tv
       - ${MEDIA_ROOT:-/volume1/Media}/downloads:/downloads
-    labels:
-      - deunhealth.restart.on.unhealthy=true
-    restart: always
-    logging: *default-logging
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8989/"]
+      test: ["CMD", "curl", "-f", "http://localhost:8989/ping"]
       interval: 2m
       timeout: 10s
       retries: 3
@@ -123,24 +133,15 @@ services:
   # Indexer Manager (Prowlarr via VPN)       #
   #############################################
   prowlarr:
+    <<: *vpn-service
     image: lscr.io/linuxserver/prowlarr:latest
     container_name: prowlarr
-    network_mode: "service:gluetun"
-    depends_on:
-      gluetun:
-        condition: service_healthy
     environment:
-      - PUID=${PUID:-1000}
-      - PGID=${PGID:-10}
-      - TZ=${TZ:-Europe/London}
+      <<: *lsio-env
     volumes:
       - ${APP_ROOT:-/volume2/docker/arr-stack}/prowlarr/config:/config
-    labels:
-      - deunhealth.restart.on.unhealthy=true
-    restart: always
-    logging: *default-logging
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9696/"]
+      test: ["CMD", "curl", "-f", "http://localhost:9696/ping"]
       interval: 2m
       timeout: 10s
       retries: 3
@@ -149,24 +150,15 @@ services:
   # Subtitle Management (Bazarr via VPN)     #
   #############################################
   bazarr:
+    <<: *vpn-service
     image: lscr.io/linuxserver/bazarr:latest
     container_name: bazarr
-    network_mode: "service:gluetun"
-    depends_on:
-      gluetun:
-        condition: service_healthy
     environment:
-      - PUID=${PUID:-1000}
-      - PGID=${PGID:-10}
-      - TZ=${TZ:-Europe/London}
+      <<: *lsio-env
     volumes:
       - ${APP_ROOT:-/volume2/docker/arr-stack}/bazarr/config:/config
       - ${MEDIA_ROOT:-/volume1/Media}/movies:/movies
       - ${MEDIA_ROOT:-/volume1/Media}/tv:/tv
-    labels:
-      - deunhealth.restart.on.unhealthy=true
-    restart: always
-    logging: *default-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:6767/"]
       interval: 2m
@@ -177,42 +169,49 @@ services:
   # Download Client (qBittorrent via VPN)    #
   #############################################
   qbittorrent:
+    <<: *vpn-service
     image: lscr.io/linuxserver/qbittorrent:latest
     container_name: qbittorrent
-    network_mode: "service:gluetun"
-    depends_on:
-      gluetun:
-        condition: service_healthy
     environment:
-      - PUID=${PUID:-1000}
-      - PGID=${PGID:-10}
-      - TZ=${TZ:-Europe/London}
-      - WEBUI_PORT=8080
-      - TORRENTING_PORT=6881
+      <<: *lsio-env
+      WEBUI_PORT: 8080
+      TORRENTING_PORT: 6881
     volumes:
       - ${APP_ROOT:-/volume2/docker/arr-stack}/qbittorrent/config:/config
       - ${MEDIA_ROOT:-/volume1/Media}/downloads:/downloads
       - ${MEDIA_ROOT:-/volume1/Media}:/media
-    labels:
-      - deunhealth.restart.on.unhealthy=true
-    restart: always
-    logging: *default-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/"]
       interval: 1m30s
       timeout: 10s
       retries: 3
 
+  # ═══════════════════════════════════════════════════════════════════════════
+  # FLARESOLVERR - Cloudflare bypass. Helps Prowlarr access protected sites.
+  # Use in Prowlarr as: http://localhost:8191 (same network stack as Prowlarr)
+  # ═══════════════════════════════════════════════════════════════════════════
+  flaresolverr:
+    <<: *vpn-service
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-Europe/London}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8191/v1"]
+      interval: 5m
+      timeout: 20s
+      retries: 3
+      start_period: 1m
+
   #############################################
-  # Media Server (Jellyfin)                  #
+  # Media Server (Jellyfin) - not behind VPN #
   #############################################
   jellyfin:
     image: lscr.io/linuxserver/jellyfin:latest
     container_name: jellyfin
     environment:
-      - PUID=${PUID:-1000}
-      - PGID=${PGID:-10}
-      - TZ=${TZ:-Europe/London}
+      <<: *lsio-env
     volumes:
       - ${APP_ROOT:-/volume2/docker/arr-stack}/jellyfin/config:/config
       - ${APP_ROOT:-/volume2/docker/arr-stack}/jellyfin/cache:/cache
@@ -220,12 +219,16 @@ services:
       - ${MEDIA_ROOT:-/volume1/Media}/tv:/media/tv:ro
     ports:
       - 8096:8096
-      - 8920:8920 # optional
-      - 7359:7359/udp # optional
-      # - 1900:1900/udp # optional
+      - 8920:8920 # optional (https)
+      - 7359:7359/udp # optional (client auto-discovery)
+      # - 1900:1900/udp # optional (DLNA)
+    # On arr-network so Jellyseerr / Sonarr / Radarr can use http://jellyfin:8096
+    # instead of the NAS LAN IP (which changes when you change router).
+    networks:
+      - arr-network
     labels:
       - deunhealth.restart.on.unhealthy=true
-    restart: always
+    restart: unless-stopped
     logging: *default-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8096/health"]
@@ -237,49 +240,28 @@ services:
   #############################################
   # Request Manager (Jellyseerr)             #
   #############################################
+  # In Jellyseerr settings use:
+  #   Jellyfin -> jellyfin : 8096
+  #   Radarr   -> gluetun  : 7878
+  #   Sonarr   -> gluetun  : 8989
   jellyseerr:
     image: fallenbagel/jellyseerr:latest
     container_name: jellyseerr
     environment:
-      - TZ=${TZ:-Europe/London}
-      - PORT=5055
-    networks:
-      arr-network:
-    ports:
-      - 5055:5055
-    labels:
-      - deunhealth.restart.on.unhealthy=true
+      TZ: ${TZ:-Europe/London}
+      PORT: 5055
     volumes:
       - ${APP_ROOT:-/volume2/docker/arr-stack}/jellyseerr/config:/app/config
-    restart: always
+    ports:
+      - 5055:5055
+    networks:
+      - arr-network
+    labels:
+      - deunhealth.restart.on.unhealthy=true
+    restart: unless-stopped
     logging: *default-logging
     healthcheck:
-      test: ["CMD", "wget", "--spider", "http://localhost:5055/api/v1/status"]
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:5055/api/v1/status"]
       interval: 2m
       timeout: 10s
       retries: 3
-
-  # ═══════════════════════════════════════════════════════════════════════════
-  # FLARESOLVERR - Cloudflare bypass. Helps Prowlarr access protected sites.
-  # Use in Prowlarr as: http://gluetun:8191
-  # ═══════════════════════════════════════════════════════════════════════════
-  flaresolverr:
-    image: ghcr.io/flaresolverr/flaresolverr:latest
-    container_name: flaresolverr
-    network_mode: "service:gluetun"
-    depends_on:
-      gluetun:
-        condition: service_healthy
-    environment:
-      - LOG_LEVEL=info
-      - TZ=${TZ:-Europe/London}
-    labels:
-      - deunhealth.restart.on.unhealthy=true
-    restart: always
-    logging: *default-logging
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8191/v1"]
-      interval: 5m
-      timeout: 20s
-      retries: 3
-      start_period: 1m
