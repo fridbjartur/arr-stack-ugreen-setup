@@ -79,7 +79,7 @@ services:
       - 8080:8080 # qbittorrent webui
       - 6881:6881 # qbittorrent tcp
       - 6881:6881/udp # qbittorrent udp
-      - 8191:8191 # flaresolverr
+      - 8191:8191 # byparr (cloudflare solver)
     networks:
       - arr-network
     restart: unless-stopped
@@ -187,22 +187,26 @@ services:
       retries: 3
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # FLARESOLVERR - Cloudflare bypass. Helps Prowlarr access protected sites.
-  # Use in Prowlarr as: http://localhost:8191 (same network stack as Prowlarr)
+  # BYPARR - Cloudflare bypass (FlareSolverr-compatible /v1 API on port 8191).
+  # Helps Prowlarr access protected sites. In Prowlarr add it as a
+  # "FlareSolverr" indexer proxy: http://gluetun:8191 (or http://localhost:8191)
+  # and give it the same tag as the indexers that need it.
   # ═══════════════════════════════════════════════════════════════════════════
-  flaresolverr:
+  byparr:
     <<: *vpn-service
-    image: ghcr.io/flaresolverr/flaresolverr:latest
-    container_name: flaresolverr
-    environment:
-      LOG_LEVEL: info
-      TZ: ${TZ:-Europe/London}
+    image: ghcr.io/thephaseless/byparr:latest
+    container_name: byparr
+    # Browser needs shared memory; /tmp in RAM reduces disk wear (per Byparr docs).
+    shm_size: "1gb"
+    tmpfs:
+      - /tmp:exec,mode=1777,size=1G
+    # Lightweight check: the image's built-in /health opens a real browser page.
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8191/v1"]
+      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "http://localhost:8191/docs"]
       interval: 5m
       timeout: 20s
       retries: 3
-      start_period: 1m
+      start_period: 3m
 
   #############################################
   # Media Server (Jellyfin) - not behind VPN #
